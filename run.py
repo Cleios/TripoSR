@@ -1,4 +1,5 @@
-import argparse
+﻿import argparse
+import imageio
 import logging
 import os
 import time
@@ -9,9 +10,9 @@ import torch
 import xatlas
 from PIL import Image
 
+from tsr.bake_texture import bake_texture
 from tsr.system import TSR
 from tsr.utils import remove_background, resize_foreground, save_video
-from tsr.bake_texture import bake_texture
 
 
 class Timer:
@@ -37,77 +38,148 @@ class Timer:
         logging.info(f"{name} finished in {t:.2f}{self.time_unit}.")
 
 
+def prepare_image(image_path: str, rembg_session, no_remove_bg: bool, foreground_ratio: float, output_dir: str):
+    image = Image.open(image_path)
+    if no_remove_bg:
+        image = image.convert("RGB")
+    else:
+        image = remove_background(image, rembg_session)
+        image = resize_foreground(image, foreground_ratio)
+        image = image.convert("RGBA")
+        image = image_to_rgba_background(image)
+
+    os.makedirs(output_dir, exist_ok=True)
+    input_save_path = os.path.join(output_dir, "input.png")
+    image.save(input_save_path)
+    return image, input_save_path
+
+
+def image_to_rgba_background(image: Image.Image) -> Image.Image:
+    if image.mode != "RGBA":
+        image = image.convert("RGBA")
+    background = Image.new("RGBA", image.size, (128, 128, 128, 255))
+    background.paste(image, mask=image.split()[3])
+    return background
+
+
+def save_mesh(mesh, output_dir: str, formats):
+    mesh_paths = {}
+    for fmt in formats:
+        mesh_path = os.path.join(output_dir, f"mesh.{fmt}")
+        mesh.export(mesh_path)
+        mesh_paths[fmt] = mesh_path
+    return mesh_paths
+
+
+def save_texture(mesh, scene_code, texture_resolution: int, output_dir: str):
+    out_texture_path = os.path.join(output_dir, "texture.png")
+    bake_output = bake_texture(mesh, model, scene_code, texture_resolution)
+    Image.fromarray((bake_output["colors"] * 255.0).astype(np.uint8)).transpose(Image.FLIP_TOP_BOTTOM).save(out_texture_path)
+    return out_texture_path
+
+
+def run_preview(scene_codes, output_dir: str, n_views: int, preview_resolution: int, preview_format: str):
+    render_images = model.render(scene_codes, n_views=n_views, height=preview_resolution, width=preview_resolution, return_type="pil")
+    out_paths = []
+    for ri, render_image in enumerate(render_images[0]):
+        path = os.path.join(output_dir, f"preview_{ri:03d}.png")
+        render_image.save(path)
+        out_paths.append(path)
+
+    preview_output = os.path.join(output_dir, f"preview.{preview_format}")
+    if preview_format == "gif":
+        imageio.mimsave(preview_output, [np.array(img) for img in render_images[0]], duration=0.1)
+    else:
+        save_video(render_images[0], preview_output, fps=30)
+    return out_paths, preview_output
+
+
 timer = Timer()
 
-
-logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO
-)
+logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 parser = argparse.ArgumentParser()
 parser.add_argument("image", type=str, nargs="+", help="Path to input image(s).")
 parser.add_argument(
     "--device",
     default="cuda:0",
     type=str,
-    help="Device to use. If no CUDA-compatible device is found, will fallback to 'cpu'. Default: 'cuda:0'",
+    help="Device to use. If no CUDA-compatible device is found, fallback to cpu.",
 )
 parser.add_argument(
     "--pretrained-model-name-or-path",
     default="stabilityai/TripoSR",
     type=str,
-    help="Path to the pretrained model. Could be either a huggingface model id is or a local path. Default: 'stabilityai/TripoSR'",
+    help="Pretrained model id or local directory.",
 )
 parser.add_argument(
     "--chunk-size",
     default=8192,
     type=int,
-    help="Evaluation chunk size for surface extraction and rendering. Smaller chunk size reduces VRAM usage but increases computation time. 0 for no chunking. Default: 8192",
+    help="Evaluation chunk size for surface extraction and rendering. Default 8192.",
 )
 parser.add_argument(
     "--mc-resolution",
     default=256,
     type=int,
-    help="Marching cubes grid resolution. Default: 256"
+    help="Marching cubes grid resolution.",
 )
 parser.add_argument(
     "--no-remove-bg",
     action="store_true",
-    help="If specified, the background will NOT be automatically removed from the input image, and the input image should be an RGB image with gray background and properly-sized foreground. Default: false",
+    help="Skip automatic background removal.",
 )
 parser.add_argument(
     "--foreground-ratio",
     default=0.85,
     type=float,
-    help="Ratio of the foreground size to the image size. Only used when --no-remove-bg is not specified. Default: 0.85",
+    help="Foreground crop ratio when background removal is enabled.",
 )
 parser.add_argument(
     "--output-dir",
     default="output/",
     type=str,
-    help="Output directory to save the results. Default: 'output/'",
+    help="Output directory for results.",
 )
 parser.add_argument(
-    "--model-save-format",
-    default="obj",
-    type=str,
+    "--output-formats",
+    nargs="+",
     choices=["obj", "glb"],
-    help="Format to save the extracted mesh. Default: 'obj'",
+    default=["obj", "glb"],
+    help="Export mesh formats.",
 )
 parser.add_argument(
     "--bake-texture",
     action="store_true",
-    help="Bake a texture atlas for the extracted mesh, instead of vertex colors",
+    help="Bake a texture atlas for the extracted mesh.",
 )
 parser.add_argument(
     "--texture-resolution",
     default=2048,
     type=int,
-    help="Texture atlas resolution, only useful with --bake-texture. Default: 2048"
+    help="Texture atlas resolution.",
 )
 parser.add_argument(
-    "--render",
+    "--preview",
     action="store_true",
-    help="If specified, save a NeRF-rendered video. Default: false",
+    help="Render preview views for the reconstructed scene.",
+)
+parser.add_argument(
+    "--preview-views",
+    default=8,
+    type=int,
+    help="Number of preview views to render when --preview is set.",
+)
+parser.add_argument(
+    "--preview-resolution",
+    default=256,
+    type=int,
+    help="Resolution for rendered preview images.",
+)
+parser.add_argument(
+    "--preview-format",
+    default="mp4",
+    choices=["mp4", "gif"],
+    help="Preview export format.",
 )
 args = parser.parse_args()
 
@@ -118,74 +190,54 @@ device = args.device
 if not torch.cuda.is_available():
     device = "cpu"
 
-timer.start("Initializing model")
-model = TSR.from_pretrained(
-    args.pretrained_model_name_or_path,
-    config_name="config.yaml",
-    weight_name="model.ckpt",
-)
+if device != "cpu":
+    logging.info(f"Using device: {device}")
+else:
+    logging.info("CUDA not available, using CPU.")
+
+logging.info("Initializing model")
+model = TSR.from_pretrained(args.pretrained_model_name_or_path, config_name="config.yaml", weight_name="model.ckpt")
 model.renderer.set_chunk_size(args.chunk_size)
 model.to(device)
-timer.end("Initializing model")
-
-timer.start("Processing images")
-images = []
+logging.info("Model initialized")
 
 if args.no_remove_bg:
     rembg_session = None
 else:
     rembg_session = rembg.new_session()
 
-for i, image_path in enumerate(args.image):
-    if args.no_remove_bg:
-        image = np.array(Image.open(image_path).convert("RGB"))
-    else:
-        image = remove_background(Image.open(image_path), rembg_session)
-        image = resize_foreground(image, args.foreground_ratio)
-        image = np.array(image).astype(np.float32) / 255.0
-        image = image[:, :, :3] * image[:, :, 3:4] + (1 - image[:, :, 3:4]) * 0.5
-        image = Image.fromarray((image * 255.0).astype(np.uint8))
-        if not os.path.exists(os.path.join(output_dir, str(i))):
-            os.makedirs(os.path.join(output_dir, str(i)))
-        image.save(os.path.join(output_dir, str(i), f"input.png"))
-    images.append(image)
-timer.end("Processing images")
+for image_path in args.image:
+    image_name = os.path.splitext(os.path.basename(image_path))[0]
+    current_dir = os.path.join(output_dir, image_name)
+    os.makedirs(current_dir, exist_ok=True)
 
-for i, image in enumerate(images):
-    logging.info(f"Running image {i + 1}/{len(images)} ...")
+    timer.start("Processing input")
+    image, input_path = prepare_image(image_path, rembg_session, args.no_remove_bg, args.foreground_ratio, current_dir)
+    timer.end("Processing input")
 
     timer.start("Running model")
     with torch.no_grad():
         scene_codes = model([image], device=device)
     timer.end("Running model")
 
-    if args.render:
-        timer.start("Rendering")
-        render_images = model.render(scene_codes, n_views=30, return_type="pil")
-        for ri, render_image in enumerate(render_images[0]):
-            render_image.save(os.path.join(output_dir, str(i), f"render_{ri:03d}.png"))
-        save_video(
-            render_images[0], os.path.join(output_dir, str(i), f"render.mp4"), fps=30
-        )
-        timer.end("Rendering")
+    if args.preview:
+        timer.start("Rendering preview")
+        preview_files, preview_output = run_preview(scene_codes, current_dir, args.preview_views, args.preview_resolution, args.preview_format)
+        logging.info(f"Preview files saved: {preview_output}")
+        timer.end("Rendering preview")
 
     timer.start("Extracting mesh")
     meshes = model.extract_mesh(scene_codes, not args.bake_texture, resolution=args.mc_resolution)
     timer.end("Extracting mesh")
 
-    out_mesh_path = os.path.join(output_dir, str(i), f"mesh.{args.model_save_format}")
-    if args.bake_texture:
-        out_texture_path = os.path.join(output_dir, str(i), "texture.png")
+    mesh_paths = save_mesh(meshes[0], current_dir, args.output_formats)
+    for fmt, path in mesh_paths.items():
+        logging.info(f"Saved {fmt.upper()} model: {path}")
 
+    if args.bake_texture:
         timer.start("Baking texture")
-        bake_output = bake_texture(meshes[0], model, scene_codes[0], args.texture_resolution)
+        texture_path = save_texture(meshes[0], scene_codes[0], args.texture_resolution, current_dir)
+        logging.info(f"Saved texture: {texture_path}")
         timer.end("Baking texture")
 
-        timer.start("Exporting mesh and texture")
-        xatlas.export(out_mesh_path, meshes[0].vertices[bake_output["vmapping"]], bake_output["indices"], bake_output["uvs"], meshes[0].vertex_normals[bake_output["vmapping"]])
-        Image.fromarray((bake_output["colors"] * 255.0).astype(np.uint8)).transpose(Image.FLIP_TOP_BOTTOM).save(out_texture_path)
-        timer.end("Exporting mesh and texture")
-    else:
-        timer.start("Exporting mesh")
-        meshes[0].export(out_mesh_path)
-        timer.end("Exporting mesh")
+    logging.info(f"Results written to {current_dir}")
